@@ -1,0 +1,105 @@
+# STRATEGY.md — btc-ledger-01
+
+## The game
+
+The bot starts with 1 BTC of paper money and trades ETH, SOL and RAY
+against BTC on 15-minute candles. Each candle line gets exactly one answer
+before the next line: `{"action":"hold"}`, `{"action":"buy","pct":N}` or
+`{"action":"sell","pct":N}`, N a whole number from 20 to 100 (percent of
+total holdings E). Every trade fills at the next candle's open and pays a
+0.3% fee. Score = final BTC × (1 − worst drawdown), computed from exact
+integers. An entry needs at least one filled trade or it takes no prize.
+
+Because the score multiplies the final BTC by one minus the worst
+drawdown, a 5% drawdown costs exactly as much as losing 5% of the final
+BTC. Exits therefore matter at least as much as entries, and position
+size matters: a smaller position loses less when the trend turns against
+it, and the fee (0.6% per round trip) punishes churn.
+
+## How it decides
+
+One independent state per asset (ETH, SOL, RAY). Prices are compared as
+log closes; all arithmetic on the bot side is floating point on ratios,
+which is safe because only comparisons and sizing use it — the engine
+keeps the exact integers.
+
+**Trend filter.** Fast EMA (span 8 candles) above slow EMA (span 24
+candles) of the log close. The EMAs are seeded with the first close seen.
+
+**Momentum confirmation.** The log return over the last 12 candles must
+exceed +1%. A crossover alone, without the asset actually having moved,
+is not enough to pay the fee.
+
+**Entry (flat only).** Buy 30% of total holdings when the trend is up,
+momentum confirms, the per-asset cooldown has expired, and the bot's own
+cash ledger can pay for the buy. At most one position per asset.
+
+**Exits (holding only).** Sell 100% (close the whole position) when any
+of these fires:
+
+- the fast EMA crosses back below the slow EMA (trend turned), or
+- the close falls more than 4% below the highest close since entry
+  (trailing stop), or
+- the close falls more than 5% below the entry fill price (hard stop).
+
+After an exit the asset cannot be bought again for 12 of its own candles
+(3 hours), so one noisy candle cannot churn the book straight back in.
+
+**Fill tracking.** An order decided on a line fills at the next candle's
+open, so the bot only counts itself as holding after the next line for
+that asset arrives at exactly t + 15 minutes, and it records the fill
+price from that candle's open. The internal ledger (cash + positions
+valued at latest closes) mirrors the engine's fills closely enough to
+size buys and to know when cash is short. A buy whose spend exceeds the
+free cash is never sent.
+
+**Determinism.** No randomness, no clock, no network. The same candle
+sequence always produces the same decisions.
+
+## Parameters (shipped defaults)
+
+| Parameter | Value | Meaning |
+| --- | --- | --- |
+| FAST / SLOW | 8 / 24 | EMA spans in candles |
+| MOM_LB / MOM_MIN | 12 / +1% | momentum lookback and minimum log return |
+| TRAIL / STOP | 4% / 5% | trailing stop under peak / hard stop under entry |
+| BUY_PCT | 30% | buy size, percent of total holdings |
+| COOLDOWN | 12 candles | no re-entry after an exit, per asset |
+
+## Why these parameters
+
+They were picked on a broad plateau, not a sharp optimum, by sweeping
+the practice window (288 fifteen-minute candles, 1–4 Dec 2026) with an
+offline replica of the house engine (exact integer math, fills at next
+open, 0.3% fee):
+
+- v1 (EMA 8/24, momentum +0.4%, trail 2%, stop 3%, cooldown 4) scored
+  **0.934 BTC** — worse than holding — with 45 trades: the exits were too
+  tight and the bot churned away 0.6% per round trip. That defect was
+  fixed by widening the stops, raising the momentum bar, and lengthening
+  the cooldown (v2).
+- Across the swept neighbourhood (EMA 8–16 / 24–64, momentum 1.0–1.5%,
+  trail 3–6%, stop 4–8%, cooldown 4–16, buy 30–50%) the practice score
+  stays **1.027–1.040 BTC** with drawdowns of 1.7–2.1%.
+- Position size was chosen for the unseen final window, not the practice
+  one: on a mirror-image falling market (every price series inverted) the
+  30% size scores **0.943 BTC / 3.16% drawdown**, clearly better than 40%
+  (0.903 / 5.36%) and 50% (0.888 / 6.23%), while giving up almost nothing
+  on the rising practice window (1.035 vs 1.040 BTC).
+
+## Practice-window result (local grade)
+
+Score **1.0354 BTC**, final **1.0542 BTC**, worst drawdown **1.78%**,
+11 trades (7 buys, 4 sells), 0 rejected. Holding flat scores 1.0000 BTC.
+
+## Limits and failure modes
+
+- The bot only trades trend; in a flat, range-bound final window it will
+  trade little and score near 1.0 BTC.
+- In a fast crash the exits fire one candle late (fills are at the next
+  open), so a gap down larger than the stops is taken in full on the
+  position's 30% share.
+- The internal ledger is an estimate: if it drifts from the engine's
+  exact holdings, a buy can be rejected for insufficient cash or a sell
+  can ask for more than held (the engine then sells the whole position,
+  which is the intended outcome anyway).

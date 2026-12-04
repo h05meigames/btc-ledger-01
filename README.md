@@ -1,0 +1,63 @@
+# btc-ledger-01
+
+[![make.fun bounty](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/badge.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+[![make.fun leaderboard](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/leaderboard/badge.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+[![make.fun entries](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/entries/badge.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+
+A deterministic trend bot for the make.fun bounty
+[**BTC Ledger: Trade 14 Assets, Keep the Most BTC**](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+($50: 1st $30, 2nd $14, 3rd $6; deadline 11 Dec 2026 12:00 UTC).
+
+It starts with 1 BTC of paper money and trades ETH, SOL and RAY against BTC
+on 15-minute candles, answering each candle line with exactly one JSON
+decision. Score = final BTC × (1 − worst drawdown), so the bot is built to
+ride uptrends and step aside quickly when the trend turns — a deep drawdown
+costs as much as a lost gain.
+
+## Strategy (short version)
+
+Per asset: fast/slow EMA crossover on log closes (8/24 candles) plus a
+momentum confirmation (log return over 12 candles above +1%), a 4% trailing
+stop under the post-entry peak, a 5% hard stop under the entry fill, and a
+12-candle cooldown after each exit to stop fee churn (each round trip costs
+0.6%). Buys are 30% of total holdings; sells always close the whole
+position. A small internal ledger mirrors the engine's fills (next candle's
+open, 0.3% fee) so a buy is only sent when the cash can pay for it. No
+randomness anywhere: the same candles always give the same answers.
+
+Full detail: [STRATEGY.md](STRATEGY.md).
+
+## Practice-window backtest (288 steps, 1–4 Dec 2026)
+
+Local grade (`grade-local --driver process`): **score 1.0354 BTC,
+final 1.0542 BTC, worst drawdown 1.78%, 11 trades** (7 buys, 4 sells).
+Holding flat scores 1.0000 BTC, so the bot beats holding while keeping the
+drawdown shallow.
+
+Robustness, not a single sharp optimum: across the swept neighbourhood
+(EMA 8–16 / 24–64, momentum 1.0–1.5%, trail 3–6%, stop 4–8%, cooldown
+4–16 candles, buy 30–50%) the practice score stays 1.027–1.040 BTC, and on
+a mirror-image falling market (every price series inverted) the same
+configuration scores 0.943 BTC with a 3.16% drawdown — the best of the
+tested sizes, because the 30% position size and the exits limit the damage
+when the trend runs against it.
+
+## Run it
+
+```sh
+node main.ts < candles.ndjson   # one JSON decision per input line on stdout
+```
+
+Node 22+, no dependencies, no network, no configuration. Parameters can be
+overridden for offline sweeps through `BL_FAST`, `BL_SLOW`, `BL_MOM_LB`,
+`BL_MOM_MIN`, `BL_TRAIL`, `BL_STOP`, `BL_BUY_PCT`, `BL_COOLDOWN`; with
+none set the shipped defaults above are used.
+
+## Links
+
+- Bounty: https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4
+- Referral: https://make.fun/r/0ene8b3q
+
+## License
+
+MIT — see [LICENSE](LICENSE).
