@@ -1,4 +1,4 @@
-// btc-ledger-01: deterministic trend bot for agent-fun/btc-ledger/v1.
+// btc-ledger-01 v4: deterministic trend bot for agent-fun/btc-ledger/v1.
 //
 // Idea: each of ETH, SOL, RAY is quoted in BTC, so a position only pays when
 // the asset beats BTC. The bot rides a rising asset and steps aside when the
@@ -7,9 +7,16 @@
 // important as entries. No randomness anywhere; the same candles always give
 // the same answers.
 //
+// Design (v4): the decision is split into two stages. First, SIGNALS — pure
+// functions of one asset's candle history that answer "is the trend up, how
+// strong is it, is the move still fresh". Second, EXECUTION — the only place
+// that touches the ledger and emits orders. Signals never see cash or
+// positions, execution never recomputes an indicator; the split is what lets
+// each stage be reasoned about (and swept) on its own.
+//
 // Per asset the bot keeps:
 //   - fast and slow EMAs of the log close (trend filter),
-//   - the log return over a lookback window (momentum confirmation),
+//   - a short ring of recent log closes (momentum over two windows),
 //   - the highest close since entry (trailing stop) and the entry fill price
 //     (hard stop), plus a short cooldown after an exit so one noisy candle
 //     cannot churn the book straight back in (each round trip costs 0.6%).
@@ -20,10 +27,13 @@
 // closely enough for sizing. Buys are a fixed share of total holdings, sells
 // always close the whole position.
 //
-// Entry: flat, fast EMA above slow EMA, momentum over the lookback above the
-// minimum, and no cooldown running. The momentum bar is deliberately high
-// (+2% over 12 candles): a crossover alone is cheap talk, and in a 72-hour
-// window the big, tradeable moves clear 2% easily while the noise does not.
+// Entry: flat, fast EMA above slow EMA by at least the minimum gap, momentum
+// over the long lookback above the minimum AND momentum over the short
+// lookback still positive — the long window proves the move is real, the
+// short window proves it has not already stalled — and no cooldown running.
+// The momentum bar is deliberately high (+2% over 12 candles): a crossover
+// alone is cheap talk, and in a 72-hour window the big, tradeable moves
+// clear 2% easily while the noise does not.
 // Exit:  fast EMA below slow EMA, or close below the trailing stop under the
 // post-entry peak, or close below the hard stop under the entry fill.
 //
@@ -48,12 +58,16 @@ function envNum(name: string, fallback: number): number {
 }
 const FAST_SPAN = envNum('BL_FAST', 8); // fast EMA span, in candles
 const SLOW_SPAN = envNum('BL_SLOW', 24); // slow EMA span, in candles
-const MOM_LOOKBACK = Math.max(1, Math.round(envNum('BL_MOM_LB', 12))); // candles
-const MOM_MIN = envNum('BL_MOM_MIN', 0.02); // min log return over lookback
+const MOM_LB = Math.max(1, Math.round(envNum('BL_MOM_LB', 12))); // long momentum lookback, candles
+const MOM_MIN = envNum('BL_MOM_MIN', 0.02); // min log return over the long lookback
+const MOM_SHORT_LB = Math.max(1, Math.round(envNum('BL_MOM_SHORT_LB', 6))); // short momentum lookback, candles
+const MOM_SHORT_MIN = envNum('BL_MOM_SHORT_MIN', 0.01); // min log return over the short lookback
+const GAP_MIN = envNum('BL_GAP_MIN', 0); // min fast-minus-slow log gap for entry; 0 = check off
 const TRAIL_PCT = envNum('BL_TRAIL', 0.04); // trailing stop under post-entry peak
 const STOP_PCT = envNum('BL_STOP', 0.05); // hard stop under entry fill price
 const BUY_PCT = Math.max(20, Math.min(100, Math.round(envNum('BL_BUY_PCT', 30))));
 const COOLDOWN = Math.max(0, Math.round(envNum('BL_COOLDOWN', 16))); // per-asset candles after an exit
+const KEEP = Math.max(MOM_LB, MOM_SHORT_LB) + 1; // log closes kept per asset (ring)
 const START_PBTC = 1_000_000_000_000;
 const FEE = 0.997; // keep 99.7% after the 0.3% fee
 
@@ -65,7 +79,7 @@ interface Pending {
 }
 
 interface AssetState {
-  closes: number[]; // log closes, newest last
+  closes: number[]; // ring of recent log closes, newest last, at most KEEP entries
   emaFast: number | null;
   emaSlow: number | null;
   qty: number; // 1e-12 units held (bot's own estimate)
@@ -138,6 +152,85 @@ function settle(s: AssetState, t: number, open: number): void {
   }
 }
 
+/**
+ * STAGE 1 — SIGNALS. Pure functions of one asset's candle history: they
+ * never see cash or positions, so they can be reasoned about on their own.
+ */
+interface Signal {
+  trendUp: boolean; // fast EMA above slow EMA
+  gap: number; // fast EMA minus slow EMA, in log points
+  momentum: number; // log return over the long lookback (-Infinity if too few closes)
+  momentumShort: number; // log return over the short lookback
+}
+
+/** Log return over `lookback` candles, from the ring of recent closes. */
+function momentumOver(s: AssetState, lookback: number, logClose: number): number {
+  if (s.closes.length <= lookback) return -Infinity;
+  return logClose - s.closes[s.closes.length - 1 - lookback];
+}
+
+function computeSignal(s: AssetState, logClose: number): Signal {
+  const gap =
+    s.emaFast !== null && s.emaSlow !== null ? s.emaFast - s.emaSlow : -Infinity;
+  return {
+    trendUp: gap > 0,
+    gap,
+    momentum: momentumOver(s, MOM_LB, logClose),
+    momentumShort: momentumOver(s, MOM_SHORT_LB, logClose),
+  };
+}
+
+/**
+ * Entry needs trend + gap + long momentum + short momentum still alive.
+ * The long window proves the move is real; the short window proves it has
+ * not already stalled before we pay the 0.3% fee to chase it.
+ */
+function entryReady(s: AssetState, sig: Signal): boolean {
+  return (
+    sig.trendUp &&
+    sig.gap >= GAP_MIN &&
+    sig.momentum > MOM_MIN &&
+    sig.momentumShort > MOM_SHORT_MIN &&
+    s.seen > s.cooldownUntil
+  );
+}
+
+/** Exit reason, or null to hold. */
+function exitReason(s: AssetState, sig: Signal, close: number): 'full' | null {
+  if (!sig.trendUp) return 'full';
+  if (s.peakPrice > 0 && close < s.peakPrice * (1 - TRAIL_PCT)) return 'full';
+  if (s.entryPrice > 0 && close < s.entryPrice * (1 - STOP_PCT)) return 'full';
+  return null;
+}
+
+/**
+ * STAGE 2 — EXECUTION. The only place that touches the ledger and emits
+ * orders; it never recomputes an indicator.
+ */
+
+/** Place a buy of BUY_PCT of total holdings, if the ledger can pay for it. */
+function placeBuy(s: AssetState, t: number): object {
+  const e = totalHoldings();
+  const spend = Math.floor((e * BUY_PCT) / 100);
+  if (spend <= 0 || spend > cash - pendingSpend) return HOLD;
+  pendingSpend += spend;
+  s.pending = { side: 'buy', t, spend, qty: 0 };
+  return { action: 'buy', pct: BUY_PCT };
+}
+
+/**
+ * Place a sell of the whole position. A sell asking for more than held
+ * closes it; the exit starts the re-entry cooldown.
+ */
+function placeSell(s: AssetState, t: number, close: number): object {
+  const e = totalHoldings();
+  const qty = Math.min(s.qty, Math.floor(((e * 1.0 * 1e12) / close)));
+  if (qty <= 0) return HOLD;
+  s.pending = { side: 'sell', t, spend: 0, qty };
+  s.cooldownUntil = s.seen + COOLDOWN;
+  return { action: 'sell', pct: 100 };
+}
+
 function decide(line: string): object {
   let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
   try {
@@ -167,42 +260,18 @@ function decide(line: string): object {
   s.emaFast = s.emaFast === null ? logClose : logClose * aF + s.emaFast * (1 - aF);
   s.emaSlow = s.emaSlow === null ? logClose : logClose * aS + s.emaSlow * (1 - aS);
   s.closes.push(logClose);
-  if (s.closes.length > 200) s.closes.splice(0, s.closes.length - 200);
+  if (s.closes.length > KEEP) s.closes.splice(0, s.closes.length - KEEP);
   if (s.qty > 0 && k > s.peakPrice) s.peakPrice = k;
 
-  const held = s.qty > 0;
-  const trendUp = s.emaFast !== null && s.emaSlow !== null && s.emaFast > s.emaSlow;
-  const momentum =
-    s.closes.length > MOM_LOOKBACK
-      ? logClose - s.closes[s.closes.length - 1 - MOM_LOOKBACK]
-      : -Infinity;
-
-  if (held) {
-    const trailHit = s.peakPrice > 0 && k < s.peakPrice * (1 - TRAIL_PCT);
-    const stopHit = s.entryPrice > 0 && k < s.entryPrice * (1 - STOP_PCT);
-    if (!trendUp || trailHit || stopHit) {
-      // Sell the whole position: a sell asking for more than held closes it.
-      const e = totalHoldings();
-      const qty = Math.min(s.qty, Math.floor(((e * 1.0 * 1e12) / k)));
-      if (qty <= 0) return HOLD;
-      s.pending = { side: 'sell', t: t as number, spend: 0, qty };
-      s.cooldownUntil = s.seen + COOLDOWN;
-      return { action: 'sell', pct: 100 };
-    }
-    return HOLD;
+  // Stage 1: signals, then stage 2: execution. Holding assets only ever
+  // exit; flat assets only ever enter.
+  const sig = computeSignal(s, logClose);
+  if (s.qty > 0) {
+    const reason = exitReason(s, sig, k);
+    if (reason === null) return HOLD;
+    return placeSell(s, t as number, k);
   }
-
-  // Flat: enter only on a confirmed uptrend with real momentum, after the
-  // cooldown, and only when the cash can pay for the buy.
-  if (trendUp && momentum > MOM_MIN && s.seen > s.cooldownUntil) {
-    const e = totalHoldings();
-    const spend = Math.floor((e * BUY_PCT) / 100);
-    if (spend > 0 && spend <= cash - pendingSpend) {
-      pendingSpend += spend;
-      s.pending = { side: 'buy', t: t as number, spend, qty: 0 };
-      return { action: 'buy', pct: BUY_PCT };
-    }
-  }
+  if (entryReady(s, sig)) return placeBuy(s, t as number);
   return HOLD;
 }
 

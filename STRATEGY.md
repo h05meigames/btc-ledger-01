@@ -23,16 +23,28 @@ log closes; all arithmetic on the bot side is floating point on ratios,
 which is safe because only comparisons and sizing use it — the engine
 keeps the exact integers.
 
+The decision is split into two stages. **Signals** are pure functions of
+one asset's candle history: trend, EMA gap, and momentum over two windows.
+**Execution** is the only place that touches the ledger and emits orders;
+it never recomputes an indicator. The split keeps each stage small enough
+to reason about on its own, and it is what the v4 revision is built on.
+
 **Trend filter.** Fast EMA (span 8 candles) above slow EMA (span 24
 candles) of the log close. The EMAs are seeded with the first close seen.
 
-**Momentum confirmation.** The log return over the last 12 candles must
-exceed +2%. A crossover alone, without the asset actually having moved,
-is not enough to pay the fee.
+**Momentum confirmation, two windows.** The log return over the last 12
+candles must exceed +2% AND the log return over the last 6 candles must
+exceed +1%. The long window proves the move is real; the short window
+proves it has not already stalled before the bot pays the fee to chase
+it. A crossover alone, without the asset actually having moved, is not
+enough to pay the fee.
 
 **Entry (flat only).** Buy 30% of total holdings when the trend is up,
-momentum confirms, the per-asset cooldown has expired, and the bot's own
-cash ledger can pay for the buy. At most one position per asset.
+both momentum windows confirm, the per-asset cooldown has expired, and
+the bot's own cash ledger can pay for the buy. At most one position per
+asset. A minimum EMA gap (`GAP_MIN`, default 0 = off) is available as a
+tunable; sweeping it to 0.1–0.2% changed nothing on any of the six test
+windows, so it stays off.
 
 **Exits (holding only).** Sell 100% (close the whole position) when any
 of these fires:
@@ -51,7 +63,8 @@ that asset arrives at exactly t + 15 minutes, and it records the fill
 price from that candle's open. The internal ledger (cash + positions
 valued at latest closes) mirrors the engine's fills closely enough to
 size buys and to know when cash is short. A buy whose spend exceeds the
-free cash is never sent.
+free cash is never sent. Recent log closes are kept in a short ring
+(only the longest lookback + 1 entries), not a growing array.
 
 **Determinism.** No randomness, no clock, no network. The same candle
 sequence always produces the same decisions.
@@ -61,7 +74,9 @@ sequence always produces the same decisions.
 | Parameter | Value | Meaning |
 | --- | --- | --- |
 | FAST / SLOW | 8 / 24 | EMA spans in candles |
-| MOM_LB / MOM_MIN | 12 / +2% | momentum lookback and minimum log return |
+| MOM_LB / MOM_MIN | 12 / +2% | long momentum lookback and minimum log return |
+| MOM_SHORT_LB / MOM_SHORT_MIN | 6 / +1% | short momentum lookback and minimum log return |
+| GAP_MIN | 0 (off) | minimum fast-minus-slow log gap for entry |
 | TRAIL / STOP | 4% / 5% | trailing stop under peak / hard stop under entry |
 | BUY_PCT | 30% | buy size, percent of total holdings |
 | COOLDOWN | 16 candles | no re-entry after an exit, per asset |
@@ -82,7 +97,7 @@ open, 0.3% fee):
   scored **1.035 BTC** on practice with 11 trades and **0.943 BTC** on the
   mirror-image falling market — and was submitted 4 Dec 2026 (receipt
   01a241b6-8229-7701-a0c6-e340483d46d7, practice-graded 1.035406 BTC).
-- v3 (this revision) raises the momentum bar to **+2%** and the cooldown
+- v3 raises the momentum bar to **+2%** and the cooldown
   to **16 candles**, keeping everything else: practice **1.037 BTC**
   (5 trades), mirror image **0.969 BTC** (6 trades). The choice was made
   on six windows — the full practice window, its mirror image, and each
@@ -93,6 +108,26 @@ open, 0.3% fee):
   score exactly 1.0000 on one half-window, i.e. they win the mirror by
   barely trading, and would score ~1.0 if the final window never clears
   their bar. v3 still trades on every one of the six windows.
+- v4 (this revision) restructures the bot into a signal stage
+  (`computeSignal`, `entryReady`, `exitReason`) and an execution stage
+  (`placeBuy`, `placeSell`), keeps a bounded ring of recent log closes
+  instead of a growing array, and adds the second momentum window: the
+  6-candle log return must exceed **+1%**. Swept on the same six windows,
+  the short bar at +1.0% and +1.1% is a clean Pareto improvement over v3:
+  practice unchanged at **1.0374 BTC** (identical decisions, 5 trades),
+  mirror image **0.969 → 0.974 BTC** (4 trades instead of 6 — two entries
+  whose 12-candle move had already stalled are filtered out, and the
+  mirror drawdown falls 1.61% → 1.35%), mirror second half **0.979 →
+  0.985 BTC**, the other three windows unchanged (mean 1.003 vs 1.001,
+  worst window 0.974 vs 0.969). At +0.9% the filter does nothing; at
+  +1.2% the mirror gain shrinks (0.971); at +1.5% the bot stops trading
+  on the mirror entirely (1.0000, 0 trades) and is rejected for the same
+  hold-bot reason as above. A partial take-profit (bank half the position
+  once it runs +1% above entry) was built, swept, and removed again: at
+  +1% it cuts practice to 1.025 BTC, at +1.5% and above it never fires on
+  any window, so no operating point earns its place. Widening the trail
+  to 5%, the stop to 6%, or moving the cooldown to 12/20 candles changes
+  nothing once the short-momentum filter is on, so the v3 values stay.
 - Across the swept neighbourhood (EMA 8–16 / 24–64, momentum 1.0–2.0%,
   trail 3–6%, stop 4–8%, cooldown 12–16, buy 25–30%) the practice score
   stays **1.023–1.040 BTC** with drawdowns of 1.2–2.1%.
@@ -102,7 +137,7 @@ open, 0.3% fee):
 Score **1.0374 BTC**, final **1.0562 BTC**, worst drawdown **1.78%**,
 5 trades (4 buys, 1 sell), 0 rejected. Holding flat scores 1.0000 BTC.
 On the mirror-image falling market the same configuration scores
-**0.9693 BTC** with a 1.61% drawdown (6 trades).
+**0.9744 BTC** with a 1.35% drawdown (4 trades: 2 buys, 2 sells).
 
 ## Limits and failure modes
 
