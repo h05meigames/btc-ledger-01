@@ -27,7 +27,7 @@ keeps the exact integers.
 candles) of the log close. The EMAs are seeded with the first close seen.
 
 **Momentum confirmation.** The log return over the last 12 candles must
-exceed +1%. A crossover alone, without the asset actually having moved,
+exceed +2%. A crossover alone, without the asset actually having moved,
 is not enough to pay the fee.
 
 **Entry (flat only).** Buy 30% of total holdings when the trend is up,
@@ -42,8 +42,8 @@ of these fires:
   (trailing stop), or
 - the close falls more than 5% below the entry fill price (hard stop).
 
-After an exit the asset cannot be bought again for 12 of its own candles
-(3 hours), so one noisy candle cannot churn the book straight back in.
+After an exit the asset cannot be bought again for 16 of its own candles
+(4 hours), so one noisy candle cannot churn the book straight back in.
 
 **Fill tracking.** An order decided on a line fills at the next candle's
 open, so the bot only counts itself as holding after the next line for
@@ -61,10 +61,10 @@ sequence always produces the same decisions.
 | Parameter | Value | Meaning |
 | --- | --- | --- |
 | FAST / SLOW | 8 / 24 | EMA spans in candles |
-| MOM_LB / MOM_MIN | 12 / +1% | momentum lookback and minimum log return |
+| MOM_LB / MOM_MIN | 12 / +2% | momentum lookback and minimum log return |
 | TRAIL / STOP | 4% / 5% | trailing stop under peak / hard stop under entry |
 | BUY_PCT | 30% | buy size, percent of total holdings |
-| COOLDOWN | 12 candles | no re-entry after an exit, per asset |
+| COOLDOWN | 16 candles | no re-entry after an exit, per asset |
 
 ## Why these parameters
 
@@ -78,19 +78,31 @@ open, 0.3% fee):
   tight and the bot churned away 0.6% per round trip. That defect was
   fixed by widening the stops, raising the momentum bar, and lengthening
   the cooldown (v2).
-- Across the swept neighbourhood (EMA 8–16 / 24–64, momentum 1.0–1.5%,
-  trail 3–6%, stop 4–8%, cooldown 4–16, buy 30–50%) the practice score
-  stays **1.027–1.040 BTC** with drawdowns of 1.7–2.1%.
-- Position size was chosen for the unseen final window, not the practice
-  one: on a mirror-image falling market (every price series inverted) the
-  30% size scores **0.943 BTC / 3.16% drawdown**, clearly better than 40%
-  (0.903 / 5.36%) and 50% (0.888 / 6.23%), while giving up almost nothing
-  on the rising practice window (1.035 vs 1.040 BTC).
+- v2 (EMA 8/24, momentum +1%, trail 4%, stop 5%, cooldown 12, buy 30%)
+  scored **1.035 BTC** on practice with 11 trades and **0.943 BTC** on the
+  mirror-image falling market — and was submitted 4 Dec 2026 (receipt
+  01a241b6-8229-7701-a0c6-e340483d46d7, practice-graded 1.035406 BTC).
+- v3 (this revision) raises the momentum bar to **+2%** and the cooldown
+  to **16 candles**, keeping everything else: practice **1.037 BTC**
+  (5 trades), mirror image **0.969 BTC** (6 trades). The choice was made
+  on six windows — the full practice window, its mirror image, and each
+  half of both — where v3 beats v2 on five of six and lifts the worst
+  window from 0.943 to 0.969 BTC (mean across the six: 1.001 vs 0.993).
+  The strictest settings swept (momentum +2% over an 8-candle lookback:
+  practice 1.038, mirror 0.994) were rejected: they trade only twice and
+  score exactly 1.0000 on one half-window, i.e. they win the mirror by
+  barely trading, and would score ~1.0 if the final window never clears
+  their bar. v3 still trades on every one of the six windows.
+- Across the swept neighbourhood (EMA 8–16 / 24–64, momentum 1.0–2.0%,
+  trail 3–6%, stop 4–8%, cooldown 12–16, buy 25–30%) the practice score
+  stays **1.023–1.040 BTC** with drawdowns of 1.2–2.1%.
 
 ## Practice-window result (local grade)
 
-Score **1.0354 BTC**, final **1.0542 BTC**, worst drawdown **1.78%**,
-11 trades (7 buys, 4 sells), 0 rejected. Holding flat scores 1.0000 BTC.
+Score **1.0374 BTC**, final **1.0562 BTC**, worst drawdown **1.78%**,
+5 trades (4 buys, 1 sell), 0 rejected. Holding flat scores 1.0000 BTC.
+On the mirror-image falling market the same configuration scores
+**0.9693 BTC** with a 1.61% drawdown (6 trades).
 
 ## Limits and failure modes
 

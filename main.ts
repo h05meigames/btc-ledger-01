@@ -21,7 +21,9 @@
 // always close the whole position.
 //
 // Entry: flat, fast EMA above slow EMA, momentum over the lookback above the
-// minimum, and no cooldown running.
+// minimum, and no cooldown running. The momentum bar is deliberately high
+// (+2% over 12 candles): a crossover alone is cheap talk, and in a 72-hour
+// window the big, tradeable moves clear 2% easily while the noise does not.
 // Exit:  fast EMA below slow EMA, or close below the trailing stop under the
 // post-entry peak, or close below the hard stop under the entry fill.
 //
@@ -47,11 +49,11 @@ function envNum(name: string, fallback: number): number {
 const FAST_SPAN = envNum('BL_FAST', 8); // fast EMA span, in candles
 const SLOW_SPAN = envNum('BL_SLOW', 24); // slow EMA span, in candles
 const MOM_LOOKBACK = Math.max(1, Math.round(envNum('BL_MOM_LB', 12))); // candles
-const MOM_MIN = envNum('BL_MOM_MIN', 0.01); // min log return over lookback
+const MOM_MIN = envNum('BL_MOM_MIN', 0.02); // min log return over lookback
 const TRAIL_PCT = envNum('BL_TRAIL', 0.04); // trailing stop under post-entry peak
 const STOP_PCT = envNum('BL_STOP', 0.05); // hard stop under entry fill price
 const BUY_PCT = Math.max(20, Math.min(100, Math.round(envNum('BL_BUY_PCT', 30))));
-const COOLDOWN = Math.max(0, Math.round(envNum('BL_COOLDOWN', 12))); // per-asset candles after an exit
+const COOLDOWN = Math.max(0, Math.round(envNum('BL_COOLDOWN', 16))); // per-asset candles after an exit
 const START_PBTC = 1_000_000_000_000;
 const FEE = 0.997; // keep 99.7% after the 0.3% fee
 
